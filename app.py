@@ -34,7 +34,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         auth = self.headers.get("Authorization", "")
         api_key = auth.replace("Bearer ", "").strip()
-        model = body.get("model", "gemini-3.5-flash-lite").strip()
+        model = body.get("model", "gemini-3.5-flash").strip()
         is_stream = body.get("stream", False)
 
         sys_parts, contents = [], []
@@ -42,18 +42,29 @@ class ProxyHandler(BaseHTTPRequestHandler):
             role, text = m.get("role"), m.get("content", "")
             if isinstance(text, list):
                 text = " ".join(p.get("text", "") for p in text if isinstance(p, dict))
+            if not text:
+                continue
             if role == "system":
                 sys_parts.append({"text": text})
             else:
                 g_role = "model" if role == "assistant" else "user"
-                contents.append({"role": g_role, "parts": [{"text": text}]})
+                if contents and contents[-1]["role"] == g_role:
+                    contents[-1]["parts"].append({"text": text})
+                else:
+                    contents.append({"role": g_role, "parts": [{"text": text}]})
 
         if not contents:
             contents.append({"role": "user", "parts": [{"text": "Hi"}]})
 
-        max_tok = body.get("max_tokens", 2048)
-        if not max_tok or max_tok < 50:
-            max_tok = 50
+        gen_config = {
+            "temperature": body.get("temperature", 0.9)
+        }
+        if body.get("top_p") is not None:
+            gen_config["topP"] = body.get("top_p")
+        
+        max_tok = body.get("max_tokens")
+        if max_tok and max_tok > 0:
+            gen_config["maxOutputTokens"] = max(max_tok, 64)
 
         payload = {
             "contents": contents,
@@ -63,10 +74,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
                 {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"}
             ],
-            "generationConfig": {
-                "temperature": body.get("temperature", 0.9),
-                "maxOutputTokens": max_tok
-            }
+            "generationConfig": gen_config
         }
         if sys_parts:
             payload["systemInstruction"] = {"parts": sys_parts}
@@ -85,7 +93,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if not candidates or "content" not in candidates[0] or "parts" not in candidates[0]["content"]:
                     reply = f"[Google API response: {json.dumps(data)}]"
                 else:
-                    reply = "".join(p.get("text", "") for p in candidates[0]["content"]["parts"])
+                    # Игнорируем внутренние thought-блоки, чтобы они не засоряли или не ломали ответ, берем только финальный текст
+                    text_parts = [p.get("text", "") for p in candidates[0]["content"]["parts"] if not p.get("thought")]
+                    if not text_parts:
+                        text_parts = [p.get("text", "") for p in candidates[0]["content"]["parts"]]
+                    reply = "".join(text_parts)
 
                 self.send_response(200)
                 self._cors()
